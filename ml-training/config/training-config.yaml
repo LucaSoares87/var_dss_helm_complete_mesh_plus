@@ -1,0 +1,432 @@
+# ============================================================================
+# 1. training-config.yaml
+# ============================================================================
+# Configuration for ML training pipeline
+# Usage: python training_pipeline.py --config training-config.yaml
+
+training:
+  # Data configuration
+  data_dir: "./data"
+  feature_store_url: "postgresql://user:pass@postgres:5432/features_db"
+  dataset_cache_ttl: 3600  # seconds
+  
+  # Model architecture
+  model_type: "lstm_mlp"  # or "3d_cnn"
+  lstm_units: 256
+  dropout: 0.3
+  l2_regularization: 0.001
+  
+  # Training hyperparameters
+  batch_size: 32
+  epochs: 100
+  learning_rate: 0.001
+  early_stopping_patience: 15
+  reduce_lr_patience: 5
+  reduce_lr_factor: 0.5
+  
+  # Data augmentation
+  augmentation:
+    enabled: true
+    rotation_degrees: 5
+    zoom_range: [0.9, 1.1]
+    brightness_range: 0.1
+    mixup_alpha: 0.2
+  
+  # Cross-validation
+  cv:
+    enabled: true
+    n_splits: 5
+    stratified: true
+  
+  # Class weights (to handle imbalance)
+  class_weights: "auto"  # or explicit dict
+
+mlflow:
+  tracking_uri: "http://mlflow-server:5000"
+  experiment_name: "var-dss-handball-detection"
+  registry_uri: "postgresql://user:pass@postgres:5432/mlflow_db"
+  
+  model_registry:
+    name: "var-handball-detector"
+    description: "LSTM + MLP classifier for handball detection"
+    tags:
+      - "production"
+      - "var-dss"
+      - "computer-vision"
+
+feature_engineering:
+  temporal_window_frames: 30
+  feature_normalization: "standard_scaler"
+  
+  features:
+    - name: "arm_velocity_m_s"
+      type: "float"
+      min_value: 0.0
+      max_value: 5.0
+    
+    - name: "ball_proximity_m"
+      type: "float"
+      min_value: 0.0
+      max_value: 3.0
+    
+    - name: "player_height_px"
+      type: "int"
+      min_value: 50
+      max_value: 300
+    
+    - name: "touch_height_m"
+      type: "float"
+      min_value: 0.0
+      max_value: 2.5
+    
+    - name: "in_penalty_box"
+      type: "bool"
+    
+    - name: "velocity_vector_x"
+      type: "float"
+      min_value: -3.0
+      max_value: 3.0
+    
+    - name: "velocity_vector_y"
+      type: "float"
+      min_value: -3.0
+      max_value: 3.0
+
+validation:
+  test_size: 0.15
+  val_size: 0.15
+  train_size: 0.70
+  random_state: 42
+
+output:
+  model_save_dir: "./models"
+  artifact_dir: "./artifacts"
+  log_dir: "./logs"
+  save_checkpoint: true
+  checkpoint_metric: "val_f1_score"
+
+logging:
+  level: "INFO"
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+
+---
+# ============================================================================
+# 2. monitoring-alerts.yaml
+# ============================================================================
+# Prometheus AlertManager rules for VAR DSS
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: var-dss-alerts
+  namespace: monitoring
+spec:
+  groups:
+    - name: var.dss.performance
+      interval: 30s
+      rules:
+        # Latency alerts
+        - alert: VARDSSPredictionLatencyHigh
+          expr: |
+            histogram_quantile(0.95,
+              rate(var_dss_prediction_latency_ms_bucket[5m])
+            ) > 1500
+          for: 5m
+          labels:
+            severity: warning
+            component: dss-core
+          annotations:
+            summary: "VAR DSS prediction latency too high"
+            description: "P95 latency: {{ $value }}ms (threshold: 1500ms)"
+            runbook: "https://wiki.cbf.example.com/var-dss/runbooks/latency"
+        
+        # Error rate alerts
+        - alert: VARDSSErrorRateHigh
+          expr: |
+            (sum(rate(var_dss_requests_total{status=~"5.."}[5m]))
+             / sum(rate(var_dss_requests_total[5m]))
+            ) > 0.05
+          for: 2m
+          labels:
+            severity: critical
+            component: dss-core
+          annotations:
+            summary: "VAR DSS error rate exceeds threshold"
+            description: "Error rate: {{ $value | humanizePercentage }} (threshold: 5%)"
+            action: "Check dss-core logs: kubectl logs -n var-maracana deployment/var-dsscore"
+        
+        # Model confidence degradation
+        - alert: ModelConfidenceDegraded
+          expr: |
+            var_dss_model_confidence_avg < 0.70
+          for: 5m
+          labels:
+            severity: warning
+            component: dss-model
+          annotations:
+            summary: "Model confidence degraded below threshold"
+            description: "Average confidence: {{ $value | humanizePercentage }}"
+            suggestion: "Trigger retraining or rollback to previous model version"
+        
+        # Feature drift detection
+        - alert: FeatureDriftDetected
+          expr: |
+            var_dss_feature_drift_detected{feature="arm_velocity_m_s"} > 0
+          for: 10m
+          labels:
+            severity: warning
+            component: dss-monitoring
+          annotations:
+            summary: "Feature drift detected in {{ $labels.feature }}"
+            description: "KL divergence exceeds threshold. Data distribution may have shifted."
+        
+        # GPU memory pressure
+        - alert: GPUMemoryHigh
+          expr: |
+            nvidia_gpu_memory_used_mb / nvidia_gpu_memory_total_mb > 0.85
+          for: 2m
+          labels:
+            severity: warning
+            component: gpu-resource
+          annotations:
+            summary: "GPU memory usage high"
+            description: "GPU {{ $labels.gpu_index }} at {{ $value | humanizePercentage }}"
+
+---
+# ============================================================================
+# 3. model-governance.yaml
+# ============================================================================
+# Model lifecycle and approval workflow
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: var-dss-governance
+  namespace: var-default
+data:
+  model-lifecycle.yaml: |
+    # VAR DSS Model Governance Framework
+    # Version: 1.0.0
+    # Last Updated: 2025-10-19
+    
+    model:
+      name: var-handball-detector
+      owner: ml-ops-team
+      stakeholders:
+        - role: "Data Scientist"
+          responsibility: "Model development, experimentation"
+        - role: "ML Engineer"
+          responsibility: "Model validation, deployment"
+        - role: "DevOps Engineer"
+          responsibility: "Infrastructure, monitoring"
+        - role: "Soccer Domain Expert"
+          responsibility: "Domain validation, rule compliance"
+    
+    versioning:
+      scheme: "semantic"
+      format: "{major}.{minor}.{patch}-{stage}"
+      example: "var-handball-detector-1.3.2-prod"
+      stages:
+        - development    # Experimental phase
+        - staging        # Ready for testing
+        - canary         # Limited production (10%)
+        - production     # Full production (100%)
+        - archived       # End of life
+    
+    promotion_criteria:
+      development_to_staging:
+        requirements:
+          - "F1-score >= 0.85 (5-fold CV)"
+          - "No data leakage detected"
+          - "All unit tests passing"
+        approval: "Data Scientist"
+        time_to_review: "24 hours"
+      
+      staging_to_canary:
+        requirements:
+          - "F1-score >= 0.87"
+          - "Latency p95 <= 1.5 seconds"
+          - "Error rate < 5%"
+          - "Smoke tests passing (K8s)"
+        approval: "ML Engineer + DevOps"
+        time_to_review: "48 hours"
+        canary_duration: "24 hours"
+      
+      canary_to_production:
+        requirements:
+          - "0% increase in error rate vs prod baseline"
+          - "P95 latency within ±200ms of baseline"
+          - "No critical bugs reported"
+          - "Soccer expert sign-off"
+        approval: "ML Ops + Product Owner"
+        time_to_review: "24 hours"
+    
+    monitoring_sla:
+      accuracy_degradation: "Alert if F1 < 0.85"
+      latency_p95: "Alert if > 1.5s"
+      error_rate: "Alert if > 5%"
+      fairness_drift: "Check daily for class imbalance"
+      data_drift: "Kolmogorov-Smirnov p-value < 0.05"
+    
+    retraining_triggers:
+      - metric: "new_labeled_data"
+        threshold: 500  # samples per class
+        action: "automatic_queue"
+      
+      - metric: "performance_degradation"
+        threshold: 0.05  # F1-score decrease
+        action: "alert_and_manual_review"
+      
+      - metric: "data_distribution_shift"
+        threshold: 0.05  # KS p-value
+        action: "alert_and_manual_review"
+      
+      - metric: "scheduled_monthly"
+        frequency: "every 30 days"
+        action: "automatic_queue"
+    
+    rollback_policy:
+      automatic_triggers:
+        - "Error rate > 10% for 5 minutes"
+        - "Accuracy drop > 10% detected"
+      manual_triggers:
+        - "By ML Ops on-call engineer"
+        - "Rollback time: < 5 minutes"
+      
+      post_rollback:
+        - "Incident report within 24 hours"
+        - "Root cause analysis"
+        - "Model quarantine for investigation"
+
+---
+# ============================================================================
+# 4. dvc-config.yaml (Data Version Control)
+# ============================================================================
+# DVC configuration for dataset versioning
+
+['dvc']
+    analytics = false
+    autostage = true
+    check_update = false
+
+['core']
+    remote = 's3storage'
+    autostage = true
+
+['remote "s3storage"']
+    url = s3://cbf-var-datasets/dvc-storage
+    profile = default
+    region = us-east-1
+
+['"cache"']
+    s3 = true
+    type = copy
+
+['local']
+    type = local
+    url = /mnt/dvc-cache
+
+# .dvc/config
+
+---
+# ============================================================================
+# 5. airflow-dags.yaml
+# ============================================================================
+# Airflow DAG for MLOps orchestration
+
+apiVersion: airflow.apache.org/v1beta1
+kind: DAG
+metadata:
+  name: var-dss-retraining-pipeline
+  namespace: airflow
+spec:
+  owner: var-mlops-team
+  schedule_interval: "@daily"  # Run daily
+  
+  tasks:
+    - name: check-new-labels
+      type: python_operator
+      task_id: check_new_labels
+      description: "Check if new labeled data exists"
+      
+    - name: data-validation
+      type: python_operator
+      depends_on_past: false
+      description: "Validate data quality and schema"
+      
+    - name: train-model
+      type: kubernetes_pod_operator
+      depends_on: [data_validation]
+      image: "ghcr.io/your-org/var-dss-trainer:latest"
+      namespace: "airflow-tasks"
+      command:
+        - python
+        - /app/training_pipeline.py
+      arguments:
+        - --config=/config/training-config.yaml
+        - --dataset-version=latest
+      resources:
+        requests:
+          memory: "8Gi"
+          cpu: "4"
+          nvidia.com/gpu: "1"
+        limits:
+          memory: "16Gi"
+          cpu: "8"
+          nvidia.com/gpu: "1"
+      
+    - name: evaluate-model
+      type: python_operator
+      depends_on: [train_model]
+      description: "Run comprehensive evaluation and comparison"
+      
+    - name: register-model
+      type: python_operator
+      depends_on: [evaluate_model]
+      description: "Register best model in MLflow"
+      
+    - name: performance-tests
+      type: kubernetes_pod_operator
+      depends_on: [register_model]
+      image: "ghcr.io/your-org/var-dss-loadtest:latest"
+      command:
+        - k6
+        - run
+        - /tests/loadtest.js
+        - --vus=50
+        - --duration=5m
+      
+    - name: approval-gate
+      type: branch_python_operator
+      depends_on: [performance_tests]
+      description: "Manual approval for staging → canary"
+      
+    - name: canary-deployment
+      type: kubernetes_pod_operator
+      depends_on: [approval_gate]
+      image: "ghcr.io/your-org/var-dss-deploy:latest"
+      command:
+        - helm
+        - upgrade
+        - var-dss
+        - charts/var-dss
+        - --set
+        - mesh.traffic.canaryWeightPredict=10
+        - --set
+        - mesh.traffic.mirrorPredict=true
+      
+    - name: monitor-canary
+      type: sensor
+      depends_on: [canary_deployment]
+      poke_interval: 300  # Check every 5 minutes
+      timeout: 86400     # 24 hours
+      mode: "poke"
+      description: "Monitor canary metrics for 24 hours"
+    
+    - name: promote-to-prod
+      type: python_operator
+      depends_on: [monitor_canary]
+      description: "Promote canary to production (100%)"
+
+  sla_interval: "1 hour"
+  max_active_runs: 1
